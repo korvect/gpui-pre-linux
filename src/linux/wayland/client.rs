@@ -1211,7 +1211,22 @@ impl WaylandConnection {
         client.register_source(
             handle.insert_source(WaylandSource::new(conn, event_queue), {
                 let mut client = pointer;
-                move |_, queue, _| queue.dispatch_pending(&mut client)
+                move |_, queue, _| {
+                    let result = queue.dispatch_pending(&mut client);
+                    // libdecor's queue can become pending when our shared display
+                    // socket is read, even if its plugin fd is no longer readable.
+                    let windows = client
+                        .get_client()
+                        .borrow()
+                        .windows
+                        .values()
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    for window in windows {
+                        window.dispatch_native_decoration();
+                    }
+                    result
+                }
             }),
             "failed to register Wayland connection source",
         )?;
@@ -1341,6 +1356,7 @@ impl WaylandConnection {
             parent,
             popup_grab,
             target_output,
+            state.loop_handle.clone(),
         )?;
 
         if window.0.toplevel().is_some() {

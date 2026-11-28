@@ -5,6 +5,8 @@ mod display;
 mod popup;
 mod serial;
 mod window;
+mod native_decor;
+mod presentation;
 
 /// Contains Types for configuring layer_shell surfaces.
 pub mod layer_shell;

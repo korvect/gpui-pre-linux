@@ -32,6 +32,8 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
+use super::native_decor::{Event as NativeDecorationEvent, NativeDecoration};
+use super::presentation::PresentationState;
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
 use gpui::{
@@ -46,6 +48,12 @@ use gpui::{
     px, size,
 };
 use gpui_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
+
+// Opt-in timings contain only dimensions, focus state and elapsed time.
+pub(super) fn window_timing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("NAUTERM_WINDOW_TRACE").as_deref() == Ok("1"))
+}
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
@@ -138,6 +146,7 @@ pub struct WaylandWindowState {
     pending_frame_callback: Option<wl_callback::WlCallback>,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
+    pending_native_configure: Option<(i32, i32, i32)>,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
@@ -255,6 +264,38 @@ impl WaylandSurfaceState {
             }));
         }
 
+        if globals.decoration_manager.is_none()
+            && params
+                .titlebar
+                .as_ref()
+                .is_some_and(|titlebar| !titlebar.appears_transparent)
+        {
+            let (native, xdg_surface, toplevel) = NativeDecoration::new(surface, params)?;
+            if matches!(params.kind, WindowKind::Floating | WindowKind::Dialog) {
+                let xdg_parent = parent.as_ref().and_then(|w| w.toplevel());
+                toplevel.set_parent(xdg_parent.as_ref());
+            }
+            let dialog = if params.kind == WindowKind::Dialog {
+                if let Some(parent) = parent.as_ref() {
+                    parent.add_child(surface.id(), true);
+                }
+                globals.dialog.as_ref().map(|manager| {
+                    let dialog = manager.get_xdg_dialog(&toplevel, &globals.qh, ());
+                    dialog.set_modal();
+                    dialog
+                })
+            } else {
+                None
+            };
+            return Ok(Self::Xdg(WaylandXdgSurfaceState {
+                xdg_surface,
+                toplevel,
+                decoration: None,
+                dialog,
+                native: Some(native),
+            }));
+        }
+
         // All other WindowKinds result in a regular xdg surface
         let xdg_surface = globals
             .wm_base
@@ -300,6 +341,7 @@ impl WaylandSurfaceState {
             toplevel,
             decoration,
             dialog,
+            native: None,
         }))
     }
 }
@@ -309,6 +351,7 @@ pub struct WaylandXdgSurfaceState {
     toplevel: xdg_toplevel::XdgToplevel,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
     dialog: Option<XdgDialogV1>,
+    native: Option<NativeDecoration>,
 }
 
 pub struct WaylandLayerSurfaceState {
@@ -376,7 +419,16 @@ fn build_popup_positioner(
 }
 
 impl WaylandSurfaceState {
+    fn native(&self) -> Option<&NativeDecoration> {
+        match self {
+            Self::Xdg(state) => state.native.as_ref(),
+            _ => None,
+        }
+    }
     fn ack_configure(&self, serial: u32) {
+        if self.native().is_some() {
+            return;
+        }
         match self {
             WaylandSurfaceState::Xdg(WaylandXdgSurfaceState { xdg_surface, .. }) => {
                 xdg_surface.ack_configure(serial);
@@ -429,6 +481,10 @@ impl WaylandSurfaceState {
     }
 
     fn set_geometry(&self, x: i32, y: i32, width: i32, height: i32) {
+        // libdecor owns the entire frame geometry, including its titlebar.
+        if self.native().is_some() {
+            return;
+        }
         match self {
             WaylandSurfaceState::Xdg(WaylandXdgSurfaceState { xdg_surface, .. }) => {
                 xdg_surface.set_window_geometry(x, y, width, height);
@@ -518,10 +574,14 @@ impl WaylandSurfaceState {
                 toplevel,
                 decoration: _decoration,
                 dialog,
+                native,
             }) => {
                 // drop the dialog before toplevel so compositor can explicitly unapply it's effects
-                if let Some(dialog) = dialog {
+                if let Some(dialog) = dialog.take() {
                     dialog.destroy();
+                }
+                if native.take().is_some() {
+                    return;
                 }
 
                 // The role object (toplevel) must always be destroyed before the xdg_surface.
@@ -602,11 +662,15 @@ impl WaylandWindowState {
             // Set max window size based on the GPU's maximum texture dimension.
             // This prevents the window from being resized larger than what the GPU can render.
             let max_texture_size = renderer.max_texture_size() as i32;
+            if let Some(native) = xdg_state.native.as_ref() {
+                native.set_max_size(max_texture_size);
+            }
             xdg_state
                 .toplevel
                 .set_max_size(max_texture_size, max_texture_size);
         }
 
+        let native = surface_state.native().is_some();
         Ok(Self {
             surface_state,
             parent,
@@ -623,7 +687,11 @@ impl WaylandWindowState {
             bounds: options.bounds,
             scale: 1.0,
             input_handler: None,
-            decorations: WindowDecorations::Client,
+            decorations: if native {
+                WindowDecorations::Server
+            } else {
+                WindowDecorations::Client
+            },
             background_appearance: WindowBackgroundAppearance::Opaque,
             fullscreen: false,
             maximized: false,
@@ -632,6 +700,7 @@ impl WaylandWindowState {
             window_bounds: options.bounds,
             in_progress_configure: None,
             resize_throttle: false,
+            pending_native_configure: None,
             client,
             appearance,
             handle,
@@ -692,63 +761,6 @@ impl WaylandWindowState {
             WindowDecorations::Server => px(0.0),
             WindowDecorations::Client => self.client_inset.unwrap_or(px(0.0)),
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PresentationState {
-    Unpresented,
-    Presented,
-    RetryBeforeFirstPresent,
-    RetryAfterPresent,
-}
-
-impl PresentationState {
-    fn requires_presentation(self) -> bool {
-        matches!(
-            self,
-            Self::RetryBeforeFirstPresent | Self::RetryAfterPresent
-        )
-    }
-
-    fn failed(self) -> Self {
-        match self {
-            Self::Unpresented | Self::RetryBeforeFirstPresent => Self::RetryBeforeFirstPresent,
-            Self::Presented | Self::RetryAfterPresent => Self::RetryAfterPresent,
-        }
-    }
-}
-
-#[cfg(test)]
-mod presentation_state_tests {
-    use super::PresentationState;
-
-    #[test]
-    fn failure_tracks_whether_the_surface_has_presented() {
-        assert_eq!(
-            PresentationState::Unpresented.failed(),
-            PresentationState::RetryBeforeFirstPresent
-        );
-        assert_eq!(
-            PresentationState::RetryBeforeFirstPresent.failed(),
-            PresentationState::RetryBeforeFirstPresent
-        );
-        assert_eq!(
-            PresentationState::Presented.failed(),
-            PresentationState::RetryAfterPresent
-        );
-        assert_eq!(
-            PresentationState::RetryAfterPresent.failed(),
-            PresentationState::RetryAfterPresent
-        );
-    }
-
-    #[test]
-    fn only_retry_states_require_presentation() {
-        assert!(!PresentationState::Unpresented.requires_presentation());
-        assert!(!PresentationState::Presented.requires_presentation());
-        assert!(PresentationState::RetryBeforeFirstPresent.requires_presentation());
-        assert!(PresentationState::RetryAfterPresent.requires_presentation());
     }
 }
 
@@ -849,6 +861,7 @@ impl WaylandWindow {
         parent: Option<WaylandWindowStatePtr>,
         popup_grab: Option<(u32, wl_seat::WlSeat)>,
         target_output: Option<wl_output::WlOutput>,
+        loop_handle: calloop::LoopHandle<'static, ()>,
     ) -> anyhow::Result<(Self, ObjectId)> {
         let surface = globals.compositor.create_surface(&globals.qh, ());
         let surface_state = WaylandSurfaceState::new(
@@ -870,6 +883,7 @@ impl WaylandWindow {
             .map(|viewporter| viewporter.get_viewport(&surface, &globals.qh, ()));
 
         let frame_ping = globals.frame_ping.clone();
+        let initial_loop_handle = loop_handle.clone();
         let this = Self(WaylandWindowStatePtr {
             state: Rc::new(RefCell::new(WaylandWindowState::new(
                 handle,
@@ -890,14 +904,98 @@ impl WaylandWindow {
             scheduled_frame_at: Rc::new(Cell::new(None)),
         });
 
-        // Kick things off
+        if let WaylandSurfaceState::Xdg(state) = &mut this.0.state.borrow_mut().surface_state
+            && let Some(native) = state.native.as_mut()
+        {
+            native.attach(this.0.clone(), loop_handle)?;
+        }
+        // Native frames are mapped by libdecor; ordinary surfaces start here.
         surface.commit();
+        let initial = this.0.clone();
+        initial_loop_handle.insert_idle(move |_| initial.dispatch_native_decoration());
 
         Ok((this, surface.id()))
     }
 }
 
 impl WaylandWindowStatePtr {
+    pub(super) fn downgrade(&self) -> impl Fn() -> Option<Self> + use<> {
+        let state = Rc::downgrade(&self.state);
+        let callbacks = Rc::downgrade(&self.callbacks);
+        let frame_loop = Rc::downgrade(&self.frame_loop);
+        let scheduled_frame_at = Rc::downgrade(&self.scheduled_frame_at);
+        let frame_ping = self.frame_ping.clone();
+        move || {
+            Some(Self {
+                state: state.upgrade()?,
+                callbacks: callbacks.upgrade()?,
+                frame_loop: frame_loop.upgrade()?,
+                scheduled_frame_at: scheduled_frame_at.upgrade()?,
+                frame_ping: frame_ping.clone(),
+            })
+        }
+    }
+    pub(super) fn dispatch_native_decoration(&self) {
+        let events = {
+            let state = self.state.borrow();
+            let Some(native) = state.surface_state.native() else {
+                return;
+            };
+            native.dispatch()
+        };
+        for event in events {
+            match event {
+                NativeDecorationEvent::Configure {
+                    width,
+                    height,
+                    state,
+                } => {
+                    // A libdecor dispatch can deliver many configurations before
+                    // a render tick. Retain the last one; never allocate a new
+                    // GPU surface for each intermediate pointer position.
+                    self.state.borrow_mut().pending_native_configure = Some((width, height, state));
+                }
+                NativeDecorationEvent::Close => {
+                    if self.handle_toplevel_event(xdg_toplevel::Event::Close) {
+                        return;
+                    }
+                }
+                NativeDecorationEvent::Commit => {
+                    self.surface().commit();
+                }
+                NativeDecorationEvent::DismissPopups => {
+                    let (client, children) = {
+                        let state = self.state.borrow();
+                        (
+                            state.client.try_get_client(),
+                            state.children.keys().cloned().collect::<Vec<_>>(),
+                        )
+                    };
+                    if let Some(client) = client {
+                        for id in children {
+                            let child = get_window(&mut client.borrow_mut(), &id);
+                            if let Some(child) = child {
+                                let popup = matches!(
+                                    child.state.borrow().surface_state,
+                                    WaylandSurfaceState::Popup(_)
+                                );
+                                if popup {
+                                    child.close();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.state.borrow().pending_native_configure.is_some() {
+            if self.frame_loop.get() == FrameLoop::Unconfigured {
+                self.frame(None, FrameRequestSource::NativeCallback);
+            } else {
+                self.request_redraw();
+            }
+        }
+    }
     pub fn handle(&self) -> AnyWindowHandle {
         self.state.borrow().handle
     }
@@ -947,6 +1045,38 @@ impl WaylandWindowStatePtr {
 
     pub fn frame(&self, signal_at: Option<Instant>, signal_source: FrameRequestSource) {
         self.frame_loop.set(FrameLoop::Ticking);
+        let pending = self.state.borrow_mut().pending_native_configure.take();
+        if let Some((width, height, flags)) = pending {
+            let next_size = size(px(width as f32), px(height as f32));
+            let visibility = if flags & (1 << 7) != 0 {
+                WindowVisibility::Hidden
+            } else {
+                WindowVisibility::Visible
+            };
+            let (visibility_changed, size_changed) = {
+                let mut state = self.state.borrow_mut();
+                state.fullscreen = flags & 4 != 0;
+                state.maximized = flags & 2 != 0;
+                if !state.maximized && !state.fullscreen {
+                    state.window_bounds.size = next_size;
+                }
+                state.tiling = Tiling {
+                    left: flags & 8 != 0,
+                    right: flags & 16 != 0,
+                    top: flags & 32 != 0,
+                    bottom: flags & 64 != 0,
+                };
+                let changed = state.visibility != visibility;
+                state.visibility = visibility;
+                (changed, state.bounds.size != next_size)
+            };
+            if visibility_changed {
+                self.report_visibility(visibility);
+            }
+            if size_changed {
+                self.resize(next_size);
+            }
+        }
         let mut state = self.state.borrow_mut();
         state.resize_throttle = false;
         // GPUI may throttle this tick without calling draw, so leave the request
@@ -960,12 +1090,26 @@ impl WaylandWindowStatePtr {
             self.frame_loop.set(FrameLoop::Parked);
             return;
         };
+        let timing = window_timing_enabled().then(Instant::now);
         request_frame_callback(RequestFrameOptions {
             force_render,
             require_presentation,
             signal_at,
             signal_source,
         });
+        if let Some(started) = timing {
+            let state = self.state.borrow();
+            eprintln!(
+                "[window-timing] surface={} phase=frame active={} native={} required={} width={} height={} us={}",
+                state.surface.id().protocol_id(),
+                state.active,
+                state.surface_state.native().is_some(),
+                require_presentation,
+                f32::from(state.bounds.size.width),
+                f32::from(state.bounds.size.height),
+                started.elapsed().as_micros()
+            );
+        }
         self.update_ime_enabled();
         drop(callbacks);
 
@@ -1542,9 +1686,26 @@ impl WaylandWindowStatePtr {
             if let Some(scale) = scale {
                 state.scale = scale;
             }
+            // The last submitted buffer has the old dimensions. A fresh
+            // presentation is required even when the compositor's interactive
+            // resize grab temporarily removes keyboard focus. Otherwise GPUI's
+            // inactive-window throttle limits resize updates to roughly 30fps.
+            state.presentation = state.presentation.invalidated();
             let device_bounds = state.bounds.to_device_pixels(state.scale);
+            let timing = window_timing_enabled().then(Instant::now);
             if let Some(renderer) = &mut state.renderer {
                 renderer.update_drawable_size(device_bounds.size);
+            }
+            if let Some(started) = timing {
+                eprintln!(
+                    "[window-timing] surface={} phase=resize active={} native={} width={} height={} us={}",
+                    state.surface.id().protocol_id(),
+                    state.active,
+                    state.surface_state.native().is_some(),
+                    device_bounds.size.width.0,
+                    device_bounds.size.height.0,
+                    started.elapsed().as_micros()
+                );
             }
             (state.bounds.size, state.scale)
         };
@@ -1803,6 +1964,9 @@ impl PlatformWindow for WaylandWindow {
             return;
         }
 
+        if let Some(native) = state.surface_state.native() {
+            native.resize(size);
+        }
         // Keep window geometry consistent with configure handling. On Wayland, window geometry is
         // surface-local: resizing should not attempt to translate the window; the compositor
         // controls placement. We also account for client-side decoration insets and tiling.
@@ -1927,6 +2091,9 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_title(&mut self, title: &str) {
+        if let Some(native) = self.borrow().surface_state.native() {
+            native.set_title(title);
+        }
         if let Some(toplevel) = self.borrow().surface_state.toplevel() {
             toplevel.set_title(title.to_string());
         }
@@ -1934,6 +2101,9 @@ impl PlatformWindow for WaylandWindow {
 
     fn set_app_id(&mut self, app_id: &str) {
         let mut state = self.borrow_mut();
+        if let Some(native) = state.surface_state.native() {
+            native.set_app_id(app_id);
+        }
         if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.set_app_id(app_id.to_owned());
         }
@@ -2082,11 +2252,22 @@ impl PlatformWindow for WaylandWindow {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
-        if renderer.draw(scene) {
+        let timing = window_timing_enabled().then(Instant::now);
+        let presented = renderer.draw(scene);
+        if let Some(started) = timing {
+            eprintln!(
+                "[window-timing] surface={} phase=present active={} presented={} us={}",
+                state.surface.id().protocol_id(),
+                state.active,
+                presented,
+                started.elapsed().as_micros()
+            );
+        }
+        if presented {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
         } else {
-            state.presentation = state.presentation.failed();
+            state.presentation = state.presentation.invalidated();
             self.0.frame_loop.set(FrameLoop::PresentationFailed);
         }
 
@@ -2214,6 +2395,12 @@ impl PlatformWindow for WaylandWindow {
 
     fn request_decorations(&self, decorations: WindowDecorations) {
         let mut state = self.borrow_mut();
+        if state.surface_state.native().is_some() {
+            state.decorations = WindowDecorations::Server;
+            update_window(state);
+            self.0.request_redraw();
+            return;
+        }
         match state.surface_state.decoration().as_ref() {
             Some(decoration) => {
                 decoration.set_mode(decorations.to_xdg());
