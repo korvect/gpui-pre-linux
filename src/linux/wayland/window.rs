@@ -1,3 +1,5 @@
+// Modified by Korvect for Nauterm.
+
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     ffi::c_void,

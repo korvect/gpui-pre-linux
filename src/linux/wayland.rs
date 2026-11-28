@@ -1,3 +1,5 @@
+// Modified by Korvect for Nauterm.
+
 mod client;
 mod clipboard;
 mod cursor;

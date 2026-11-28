@@ -1,3 +1,5 @@
+// Added by Korvect for Nauterm.
+
 //! Pure surface-presentation demand model; runnable with `rustc --test`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PresentationState {

@@ -1,3 +1,5 @@
+// Modified by Korvect for Nauterm.
+
 use std::{
     cell::{RefCell, RefMut},
     hash::Hash,

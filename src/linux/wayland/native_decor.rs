@@ -1,3 +1,5 @@
+// Added by Korvect for Nauterm.
+
 //! libdecor owns the xdg role and its native GTK decoration. All callbacks run
 //! on the Wayland thread and only enqueue events; GPUI callbacks run afterwards.
 use super::window::WaylandWindowStatePtr;
